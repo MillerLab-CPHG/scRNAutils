@@ -1,223 +1,343 @@
 
 
-#' Process scRNA libraries 
+#' Process scRNA libraries. 
 #' 
-#' A function that will handle QC (doublet and ambient RNA removal) and processing for individual scRNA libraries
+#' A function that will handle QC (doublet and ambient RNA removal) and robust processing for individual scRNA libraries.
 #' 
-#' @param count_matrix sparse count matrix required as initial input. As of now, make it accept 
-#' a filtered_feature_bc_matrix with a Seurat::Read10X or a txt file. Maybe this is better
-#' handled out of the function since we'd also be dealing with h5 files. Maybe we can do this later
-#' but not priority right now
-#' @param library_id A character indicating the id for the library.
-#' @param study_name A character string indicating the study that generated the data.
-#' @param min_res A numeric indicating lower boundary for sil analysis
-#' @param max_res A numeric indicating upper boundary for sil analysis
-#' @param dbl_remove_iter A numeric indicating how many iterations we need to run for getting consensus doublets
-#' @param genes_of_interest A character vector with genes of interest for checking expression before and after QC.
-#' @param min_UMI A numeric indicating min number of UMIs to keep.
-#' @param max_UMI A numeric indicating max number of UMIs to keep.
-#' @param min_features A numeric indicating the minimum number of genes cells should express to be included.
-#' @param max_features A numeric indicating the maximum number of genes cells should express to be included.
-#' @param max_mt_percent A numeric indicating the max percentage of reads mapped to the mito genome. 
-#' @param max_hb_percent A numeric indicating the max percentage of reads mapped to hemoglobin genes. 
-#' @param arterial_origin A character string indicating vascualr bed of the data.
-#' @param disease_status A character string indicating disease status of the library (e.g., lesion vs non-lesion)
-#' @param sex A character string indicating sex of the subject. 
-#' @return A list where the first object is the processed Seurat obj and remaining objects are UMAP plots before and after QC. 
+#' @param countsMatrix sparse count matrix required as initial input. As of now, it accepts 
+#'  a filtered_feature_bc_matrix that can be loaded with Seurat::Read10X or a txt file. Maybe this is better
+#'  handled out of the function since we'd also be dealing with h5 files. 
+#' @param computeSil A boolean indicating whether silhouette coefficients should be computed to determine
+#'  the resolution parameter for clustering. 
+#' @param minRes A numeric indicating lower boundary for silhouette analysis.
+#' @param maxRes A numeric indicating upper boundary for silhouette analysis.
+#' @param dblFindIter A numeric indicating how many iterations we need to run for getting consensus doublets.
+#' @param clusteringAlg A character vector indicating whether to perform louvain or leiden clustering.
+#' @param queryFeatures A character vector with genes of interest for checking expression before and after QC.
+#' @param UMI A boolean indicating whether the read type is a UMI.
+#' @param renameCells A boolean indicating if cells should be renamed by appending the library ID as prefix. 
+#' @param makeAnnData A boolean indicating whether we want to generate an .h5ad file for the processed Seurat object.
+#' @param annDataParentDir A character vector indicating the parent directory where we want to save the produced .h5ad object.
+#' @inheritParams seuratSCTprocess
+#' 
+#' @return A list where the first object is the processed Seurat obj and lots of other QC stats and plots. 
+#' 
 #' @export
-#' @examples 
-#' seurat_outs = doitall(counts_matrix, "rpe004", "pan_et_al")
-
-doitall = function(counts_matrix, 
-                   library_id, 
-                   study_id,
-                   min_res=0.3, 
-                   max_res=1.9, 
-                   dbl_remove_iter=3,
-                   clustering_alg="louvain",
-                   genes_of_interest=NULL,
-                   min_UMI=200 ,
-                   max_UMI=20000,
-                   min_features=200,
-                   max_features=4000,
-                   max_mt_percent=10,
-                   max_hb_percent=5,
-                   arterial_origin=NULL,
-                   disease_status=NULL,
-                   sex=NULL) {
-  
-  # Validate counts matrix input
-  if (!methods::is(counts_matrix, "dgCMatrix")) {
-    if(methods::is(counts_matrix, "Matrix")) {
-      counts_matrix = as.sparse(counts_matrix)
+#' 
+doItAll = function(
+  countsMatrix, 
+  libraryID,
+  studyID,
+  tissueSource,
+  seqPlatform = "10x",
+  seqWorflow = "cell",
+  UMI = TRUE,
+  dblFindIter = 3,
+  seuratFilter = TRUE,
+  computeSil = TRUE,
+  minRes = 0.2,
+  maxRes = 0.8,
+  clusteringAlg = "louvain",
+  renameCells = FALSE, 
+  makeAnnData = FALSE,
+  annDataParentDir = NULL,
+  queryFeatures = NULL,
+  ...
+  ){
+  # Validate counts matrix input.
+  if (!methods::is(countsMatrix, "dgCMatrix")) {
+    if(methods::is(countsMatrix, "Matrix")) {
+      countsMatrix = as.sparse(countsMatrix)
     } else {
-      msg = paste("Your counts matrix should be provided in matrix or sparse matrix format (dgCMatrix)!. Got ", 
-                  class(counts_matrix))
+      msg = paste("Your counts matrix should be provided in matrix or 
+                  sparse matrix format (dgCMatrix)!. Got ", 
+                  class(countsMatrix))
       stop(msg)
     }
   }
+  preQCcols = as.numeric(dim(countsMatrix)[2])
+  message(paste("Your prefiltered count matrix has", 
+                dim(countsMatrix)[1], "genes and",
+                preQCcols, "cells"))
   
-  # How many rows and columns do this matrix have?
-  message(paste("Your prefiltered count matrix has", dim(counts_matrix)[1], "rows and",
-                dim(counts_matrix)[2], "columns"))
+  # Do a first round of clustering for doublet removal.
+  seuratObj = CreateSeuratObject(
+    counts = countsMatrix,
+    project = libraryID,
+    min.cells = 10,
+    min.features = 200
+    )
+  seuratObj = seuratSCTprocess(
+    seuratObj = seuratObj, 
+    libraryID = libraryID, 
+    studyID = studyID, 
+    tissueSource = tissueSource,
+    seuratFilter = FALSE,
+    regressMitoRibo = FALSE,
+    rmMitoRiboVarGenes = FALSE
+    )
+  # Return some key pre-QC metrics. 
+  qcMetrics = c("nFeature_RNA", "nCount_RNA", "percent.mt", 
+                "percent.ribo", "percent.hb")
+  qcPlot = plotRNAFeatureList(
+    seuratObj = seuratObj, 
+    features = qcMetrics
+    )
+  summaryDF = makeSumStatsDF(seuratObj = seuratObj, seqPlatform = seqPlatform)
+  complexityPlot = plotRNAcomplexity(seuratObj = seuratObj, cor = TRUE, UMI = UMI)
   
-  # Load genes for regressing out cell cycle variance
-  #Seurat::cc.genes.updated.2019
-  #s.genes = cc.genes.updated.2019$s.genes
-  #g2m.genes = cc.genes.updated.2019$g2m.genes
-  
-  # QC (removal of doublets)
-  # To do this we need to create a Seurat object and do a first round of clustering
-  # Keep genes expressed in at least 10 cells and cells with more than 200 expressed genes
-  seurat_obj = Seurat::CreateSeuratObject(counts = counts_matrix,
-                                          project = library_id,
-                                          min.cells = 10,
-                                          min.features = 200)
-  
-  # Do a first round of clustering for doublet removal
-  # Set the seurat_filter arg to FALSE. We dont need to remove low quality cells
-  # for this first round of clustering 
-  seurat_obj = Seurat_SCT_process(seurat_obj = seurat_obj, 
-                                  seurat_filter = FALSE,
-                                  library_id = library_id, 
-                                  study_id = study_id)
-  
-  # How do we define the right clustering parameters? Maybe we need to calc sil scores
-  # Define range of resolutions to test, create euclidean distance matrix and calculate silhouette coeffs
-  # Min and max resolutions default to 0.3 and 1.9 but can be overwritten to any values really
-  message("--------------------------------------------------------------------------------
-  Calculating maximum avg silhouette score for the provided clustering resolutions
-  --------------------------------------------------------------------------------")
-  clustering_res = seq(min_res, max_res, by=0.1)
-  prefiltered_sil_scores = calc_sil_scores(seurat_obj, clustering_res)
-  
-  # Get mean sil_scores per resolution and select the maximum. Call our wrapper in utiliy
-  max_sil_res = max_avg_sil_score(prefiltered_sil_scores)
-  message("The maximum avg sil score for prefiltered dataset is ", max_sil_res)
-  
-  
-  # Now we use the max avg sil value to cluster data. Louvain clustering is probably fine
-  # to identify doublets
-  seurat_obj =  FindClusters(seurat_obj, resolution = max_sil_res)
-  before_qc_clusters = DimPlot(seurat_obj, reduction = "umap", label = TRUE)
-  
-  # Produce a list of whatever genes the user needs
-  if (!is.null(genes_of_interest)) {
-    before_qc_features = plot_gene_UMAP_list(seurat_object=seurat_obj,
-                                             genes_of_interest=genes_of_interest)
+  # Compute silhouette scores. 
+  if (computeSil) {
+    # Define res range, create euclidean dist matrix and calculate silhouette coeffs.
+    message("-----------------------------------------------------------------------
+    Calculating maximum avg silhouette score for the provided clustering resolutions
+    --------------------------------------------------------------------------------")
+    clusteringRes = seq(minRes, maxRes, by = 0.1)
+    prefiltSilcoeff = calcSilScores(seuratObj, clusteringRes)
+    
+    # Get mean sil_scores per resolution. 
+    if (!all(sapply(prefiltSilcoeff, is.null))) {
+      clusterResPre = maxAvgSil(prefiltSilcoeff)
+      message("The resolution with the maximum avg sil score for prefiltered dataset is ", 
+              clusterResPre)
+    } else {
+      clusterResPre = minRes
+    }
+  } else {
+    message(
+      paste0("Bypassing silhouette scores computation. Setting resolution to ", maxRes)
+      )
+    clusterResPre = maxRes
   }
-
-  ######################################################################
-  # STEP 3: Once we have defined our clusters, we can proceed to remove doublets with the wrapper
-  # we wrote in the utility script. 
+  
+  # Cluster data and make pre-QC clusters plots. 
+  seuratObj =  FindClusters(seuratObj, resolution = clusterResPre)
+  preQCclusters = DimPlot(seuratObj, reduction = "umap", label = TRUE) + 
+    custom_theme()
+  
+  # Produce a list of whatever genes the user needs.
+  if (!is.null(queryFeatures)) {
+    preQCfeatures = plotFeatureUMAPList(
+      seuratObj = seuratObj,
+      queryFeatures =  queryFeatures
+      )
+  }
+  
+  # STEP 3: Remove doublets with our scDblFinder wrapper.
   message("------------------
   Finding doublets...
   -------------------")
-  doublet_ids = scDblFinder_clusters(seurat_obj=seurat_obj, 
-                                     nrep=dbl_remove_iter )
-  message("There are ", length(doublet_ids), "from ", 
-          dbl_remove_iter, " iterations of scDblFinder")
+  doubletIDs = scDblFinderClusters(
+    seuratObj = seuratObj, 
+    nrep = dblFindIter
+    )
+  message("There are ", length(doubletIDs), "from ", 
+          dblFindIter, " iterations of scDblFinder")
   
-  # First filtering step: remove consensus doublet IDs
-  singlets = setdiff(colnames(counts_matrix), doublet_ids)
-  message("There are ", length(singlets), " cells remaining after removing doublets")
+  # First filtering step: remove consensus doublet IDs.
+  singlets = setdiff(colnames(countsMatrix), doubletIDs)
+  message("There are ", length(singlets), 
+          " cells remaining after removing doublets")
+  doubletsUMAP = DimPlot(seuratObj, cells.highlight = doubletIDs) + 
+    custom_theme() + 
+    ggtitle("Consensus doublets")
   
-  # Create a new seurat obj keeping only singlets
-  seurat_obj = CreateSeuratObject(counts=counts_matrix[, singlets],
-                                  project=library_id,
-                                  min.cells=10,
-                                  min.features=200)
-  
-  # Clean newly filtered counts matrix from ambient RNA using our own decontX wrapper
-  # within the utility script. 
+  # Create a new seurat obj keeping only singlets.
+  seuratObj = CreateSeuratObject(
+    counts=countsMatrix[, singlets],
+    project = libraryID,
+    min.cells = 10,
+    min.features = 200
+    )
   message("---------------------------------------------------------
   Removing ambient RNA...because who doesn't like cleaner data? -
   ------------------------------------------------------------------")
+  # This step will reduce the number of UMIs to less than the specified threshold above
+  # because it's removing contaminating reads. This means we might have to harcode 
+  # a lower bound threshold
+  seuratObj = decontXremove(seuratObj = seuratObj)
   
-  seurat_obj = decontX_remove(seurat_obj=seurat_obj)
+  contScores = plotRNAFeature(
+    seuratObj = seuratObj, 
+    feature = "contamination_scores"
+    )
   
-  ##########################################################################
-  # STEP4: Normalization and dimensionality reduction of cleaned counts matrix
-  # In this case, the matrix will be further filtered according to nUMIs,
-  # nFeatures and percentage of reads mapped to mitochondrial genome. 
-  seurat_obj = Seurat_SCT_process(seurat_obj=seurat_obj,
-                                  seurat_filter=TRUE,
-                                  library_id=library_id,
-                                  study_id=study_id,
-                                  min_UMI=min_UMI,
-                                  max_UMI=max_UMI,
-                                  min_features=min_features,
-                                  max_features=max_features,
-                                  max_mt_percent=max_mt_percent,
-                                  max_hb_percent=max_hb_percent,
-                                  arterial_origin=arterial_origin,
-                                  disease_status=disease_status,
-                                  sex=sex)
+  # Add pre QC plots. 
+  preQCmetrics = list(
+    metricsPlot = qcPlot, 
+    metricsSummary = summaryDF,
+    libraryComplexity = complexityPlot, 
+    doubletsUMAP = doubletsUMAP,
+    contaminationScores = contScores
+  )
   
-  # Before clustering we need to define the most optimal resolution... again
-  message("-------------------------------------------------------------------------------
-  Calculating maximum avg silhouette score for the provided clustering resolutions
-  --------------------------------------------------------------------------------")
+  # STEP 4: Normalization and dim reduction of cleaned counts matrix.
+  # Args inherited from SCTprocess.
+  seuratObj = seuratSCTprocess(
+    seuratObj = seuratObj,
+    libraryID = libraryID,
+    studyID = studyID,
+    tissueSource = tissueSource,
+    seuratFilter = seuratFilter,
+    seqPlatform = seqPlatform,
+    ...
+    )
   
-  if (clustering_alg == "leiden") {
-    filtered_sil_scores = calc_sil_scores(seurat_obj, 
-                                          clustering_res,
-                                          clustering_alg="leiden")
-  } else if (clustering_alg == "louvain") {
-    filtered_sil_scores = calc_sil_scores(seurat_obj, 
-                                          clustering_res,
-                                          clustering_alg="louvain")
-  }
+  # Add complexity scores into metadata.
+  nGenes = seuratObj$nFeature_RNA
+  nReads = seuratObj$nCount_RNA
+  seuratObj$log10GenesPerReads = log10(nGenes) / log10(nReads)
   
-  filtered_max_sil_score = max_avg_sil_score(filtered_sil_scores)
-  
-  message("The maximum avg sil score for the filtered data is ", filtered_max_sil_score)
-  
-  # Now we can cluster the data 
-  message("Clustering data...")
-  
-  # Add arg to produce clusters using either Louvain or Leiden algorithm
-  if (clustering_alg == "leiden") {
-    seurat_obj = FindClusters(seurat_obj, 
-                              resolution=filtered_max_sil_score,
-                              algorithm=4)
-  } else if (clustering_alg == "louvain") {
-    seurat_obj = FindClusters(seurat_obj, 
-                              resolution = filtered_max_sil_score,
-                              algorithm=1)
+  # Compute silhouette coefficients.
+  if (computeSil) {
+    # Define the optimal clustering resolution.
+    message("-------------------------------------------------------------------------------
+    Calculating maximum avg silhouette score for the provided clustering resolutions
+    --------------------------------------------------------------------------------")
+    filteredSilCoeff = calcSilScores(
+      seuratObj = seuratObj,
+      clusteringRes,
+      clusteringAlg = ifelse(clusteringAlg == "louvain", "louvain", "leiden")
+    )
+    if (!all(sapply(prefiltSilcoeff, is.null))) {
+      clusterResPos = maxAvgSil(filteredSilCoeff)
+      message("The resolution with the maximum avg sil score for the filtered data is ", 
+              clusterResPos)
+    } else {
+      clusterResPos = minRes
+    }
+    
   } else {
-    msg = "Clustering algorithm should be either louvain or leiden..."
-    stop(msg)
+    message(
+      paste0("Bypassing silhouette scores computation. Setting resolution to ", maxRes)
+    )
+    clusterResPos = maxRes
   }
   
-  after_qc_clusters = DimPlot(seurat_obj, reduction = "umap", label = TRUE)
+  # Cluster data. 
+  message("Clustering data...")
+  # 1 = Louvain; 4 = Leiden
+  seuratObj = FindClusters(
+    seuratObj,
+    resolution = clusterResPos,
+    algorithm = ifelse(clusteringAlg == "louvain", 1, 4))
+  
+  # Make QC plots.
+  message("Producing output plots...")
+  postQCclusters = DimPlot(seuratObj, reduction = "umap", label = TRUE) + 
+    custom_theme()
+  percentPlots = plotFeatureUMAPList(seuratObj = seuratObj,
+    queryFeatures = c(
+      "percent.ribo", 
+      "percent.mt",
+      "contamination_scores")
+    )
+  
+  # Rename cells
+  if (renameCells) {
+    message("Saving original cell barcodes...")
+    seuratObj$original_cell_bc = Cells(seuratObj)
+    
+    message("Appending library ID to cell barcodes...")
+    newCellNames = paste0(libraryID, "_", Cells(seuratObj))
+    seuratObj = Seurat::RenameCells(seuratObj, new.names = newCellNames)
+  }
+  
+  # Save post-QC plots and stats.
+  postQCcols = ncol(seuratObj)
+  postQCmetrics = list(
+    cellNumber = data.frame(preQCcells = preQCcols, postQCcells = postQCcols),
+    metricsPlot = plotRNAFeatureList(
+      seuratObj = seuratObj, 
+      features = c(qcMetrics, "contamination_scores")
+      ),
+    metricsSummary = makeSumStatsDF(seuratObj = seuratObj, seqPlatform = seqPlatform),
+    libraryComplexity = plotRNAcomplexity(
+      seuratObj = seuratObj, 
+      cor = TRUE , 
+      UMI = UMI
+      ),
+    complexityHist = plotRNAcomplexityHist(seuratObj = seuratObj),
+    contaminationScores = percentPlots$contamination_scores,
+    percentRiboplot = percentPlots$percent.ribo,
+    percentMTplot = percentPlots$percent.mt,
+    topGenes = plotTopAvgExpr(seuratObj = seuratObj, makeBoxplot = TRUE)
+    )
   
   # Produce list of gene expression plots after QC. 
-  if (!is.null(genes_of_interest)) {
-    after_qc_features = plot_gene_UMAP_list(seurat_object=seurat_obj,
-                                            genes_of_interest=genes_of_interest)
+  if (!is.null(queryFeatures)) {
+    postQCfeatures = plotFeatureUMAPList(
+      seuratObj = seuratObj,
+      queryFeatures = queryFeatures
+      )
+  }
+  # Convert to Anndata.
+  if (makeAnnData) {
+    if (is.null(annDataParentDir)) {
+      message("makeAnndata set to TRUE but not dir path provided, writing to home dir...")
+      annDataParentDir = "~/scRNAutils_anndata_outs/"
+    }
+    if (!dir.exists(annDataParentDir)) {
+      message("Directory for output .h5ad file doesn't exist, creating one...")
+      dir.create(annDataParentDir)
+    }
+    message("Converting Seurat object into AnnData object...")
+    tryCatch({
+      # Need raw counts for scvi-tools modeling.
+      assays = c("SCT", "RNA")
+      for (assay in assays) {
+        if (assay == "RNA") {
+          #Convert RNA assay to Assay3.
+          seuratObj[["RNA"]] = suppressWarnings(
+            as(object = seuratObj[["RNA"]], Class = "Assay")
+          )
+        }
+        sceasy::convertFormat(
+          obj = seuratObj,
+          from = c("seurat"),
+          to = c("anndata"),
+          assay = assay,
+          main_layer = "counts",
+          drop_single_values = FALSE,
+          outFile = paste0(
+            annDataParentDir, "/", 
+            unique(seuratObj$sample), "_", assay,
+            "_counts.h5ad"
+            )
+          )
+        if (assay == "RNA") {
+          #Convert RNA assay back to Assay5.
+          seuratObj[["RNA"]] = suppressWarnings(
+            as(object = seuratObj[["RNA"]], Class = "Assay5")
+          )
+        }
+      }
+    }, 
+      error = function(e) {
+        cat("Sorry the object couldn't be converted:", 
+            conditionMessage(e))
+        }
+    )
+  }
+  
+  outputs = list(
+    seuratObj = seuratObj,
+    doubletBC = doubletIDs,
+    preQCstats = preQCmetrics,
+    postQCstats = postQCmetrics,
+    preQCclusters = preQCclusters,
+    postQCclusters = postQCclusters
+    )
+  if (!is.null(queryFeatures)) { 
+    outputs[["preQCfeatures"]] = preQCfeatures
+    outputs[["postQCfeatures"]] = postQCfeatures
   }
   
   message("---------------------------------------------------
   The input library has been succesfully processed :)
   ---------------------------------------------------")
   
-  if (!is.null(genes_of_interest)) {
-    seurat_outputs = list(seurat_obj = seurat_obj,
-                          doublet_barcodes = doublet_ids,
-                          before_qc_clusters = before_qc_clusters,
-                          after_qc_clusters = after_qc_clusters,
-                          before_qc_features = before_qc_features,
-                          after_qc_features = after_qc_features)
-  } else {
-    seurat_outputs = list(seurat_obj = seurat_obj,
-                          doublet_barcodes = doublet_ids,
-                          before_qc_clusters = before_qc_clusters,
-                          after_qc_clusters = after_qc_clusters)
-  }
-  
-  return(seurat_outputs)
-  
+  return(outputs)
 }
 
 
